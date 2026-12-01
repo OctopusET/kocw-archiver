@@ -48,6 +48,11 @@ Or run scripts directly with the virtualenv Python (`.venv/bin/python`).
 .venv/bin/python kocw_phase0.py summarize --probe 100
 ```
 
+5. Upload the Phase 0 WARC files, metadata, manifest, and RFC 3161 timestamp to Internet Archive (requires `IA_ACCESS` and `IA_SECRET`; add `--dry-run` to preview):
+```sh
+IA_ACCESS=... IA_SECRET=... .venv/bin/python kocw_phase0.py upload-ia --identifier kocw-2026-phase0-metadata
+```
+
 Pass `--out DIR` to any subcommand to change the output directory (default: `phase0`).
 
 ## Phase 1/2: Sharded BagIt Mirror

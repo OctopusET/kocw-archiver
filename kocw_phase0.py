@@ -6,6 +6,7 @@ Subcommands:
   discover [--out DIR] [--no-resolve]    Enumerate all KOCW kemIds across all listings and catalog.
   crawl [--out DIR] [--workers N]        Archive all kemView.do pages to WARC 1.1 + courses.jsonl.
   summarize [--out DIR] [--probe N]      Compute scope/size summary, SHA-256 manifest, RFC 3161 timestamp.
+  upload-ia [--out DIR] [--identifier]   Upload Phase 0 WARCs, metadata, manifest, and timestamp to archive.org.
 """
 
 import argparse
@@ -15,6 +16,7 @@ import hashlib
 import html
 import io
 import json
+import os
 import random
 import re
 import socket
@@ -748,20 +750,23 @@ def probe_video_sizes(lectures_pool: list, sample_n: int):
 
     def probe_one(loc):
         session = get_session()
-        r = session.post('https://www.kocw.net/home/vod.do', data={'l': loc, 't': 'm'}, timeout=20)
-        vurl = r.text.strip()
-        if not vurl.startswith(('http://', 'https://')):
+        try:
+            r = session.post('https://www.kocw.net/home/vod.do', data={'l': loc, 't': 'm'}, timeout=25)
+            vurl = r.text.strip()
+            if not vurl.startswith(('http://', 'https://')):
+                return None, None
+            host = urllib.parse.urlsplit(vurl).hostname or ''
+            r2 = session.get(vurl, headers={'Range': 'bytes=0-0'}, timeout=25)
+            cr = r2.headers.get('Content-Range', '')
+            m = re.search(r'/(\d+)$', cr)
+            if m:
+                return int(m.group(1)), host
+            cl = r2.headers.get('Content-Length')
+            if r2.status_code == 200 and cl and cl.isdigit():
+                return int(cl), host
+            return None, host
+        except Exception:
             return None, None
-        host = urllib.parse.urlsplit(vurl).hostname or ''
-        r2 = session.get(vurl, headers={'Range': 'bytes=0-0'}, timeout=20)
-        cr = r2.headers.get('Content-Range', '')
-        m = re.search(r'/(\d+)$', cr)
-        if m:
-            return int(m.group(1)), host
-        cl = r2.headers.get('Content-Length')
-        if r2.status_code == 200 and cl and cl.isdigit():
-            return int(cl), host
-        return None, host
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         for sz, host in pool.map(probe_one, picks):
@@ -917,6 +922,114 @@ def cmd_summarize(out_dir: Path, probe_n: int = 100):
         print(f'RFC 3161 generation skipped: {e}')
 
 
+DEFAULT_IA_IDENTIFIER = 'kocw-2026-phase0-metadata'
+PHASE0_UPLOAD_FILES = (
+    'courses.jsonl',
+    'discovered_kems.json',
+    'summary.json',
+    'catalog_latest.html',
+    'unmatched_catalog.json',
+    'manifest-sha256.txt',
+    'manifest-sha256.txt.tsq',
+    'manifest-sha256.txt.tsr',
+)
+
+
+def cmd_upload_ia(out_dir: Path, identifier: str = DEFAULT_IA_IDENTIFIER, dry_run: bool = False):
+    warc_dir = out_dir / 'warc'
+    targets = sorted(warc_dir.glob('*.warc.gz')) if warc_dir.is_dir() else []
+    targets += [out_dir / name for name in PHASE0_UPLOAD_FILES if (out_dir / name).is_file()]
+    if not targets:
+        raise SystemExit(f'No Phase 0 artifacts found in {out_dir}')
+
+    total_bytes = sum(p.stat().st_size for p in targets)
+    summary_file = out_dir / 'summary.json'
+    summary = {}
+    if summary_file.is_file():
+        try:
+            summary = json.loads(summary_file.read_text(encoding='utf-8'))
+        except Exception:
+            summary = {}
+
+    snap_date = (summary.get('generated_utc') or utc_now())[:10]
+    desc = (
+        'Pre-shutdown ISO 28500 WARC 1.1 metadata archive of Korea Open CourseWare '
+        '(KOCW, https://www.kocw.net), scheduled for permanent shutdown on 2026-12-30 24:00 KST. '
+        'Includes WARC 1.1 captures, courses.jsonl, catalog exports, SHA-256 manifest, '
+        'and RFC 3161 TSA timestamp.'
+    )
+    if summary.get('existing_courses'):
+        desc += (
+            f' Snapshot covers {summary["existing_courses"]} courses '
+            f'({summary.get("kocw_hosted_videos", 0)} KOCW-hosted videos, '
+            f'{summary.get("kocw_hosted_docs", 0)} docs, '
+            f'{summary.get("caption_files", 0)} captions).'
+        )
+
+    meta = {
+        'mediatype': 'web',
+        'collection': 'opensource',
+        'title': 'KOCW (Korea Open CourseWare) Phase 0 Metadata Archive (2026-12)',
+        'creator': 'Korea Education and Research Information Service (KERIS)',
+        'date': snap_date,
+        'language': 'kor',
+        'subject': ['KOCW', 'Korea Open CourseWare', 'WARC', 'webarchive', 'MOOC', 'metadata'],
+        'source': 'https://www.kocw.net/',
+        'description': desc,
+    }
+
+    if dry_run:
+        print(f'IA target: https://archive.org/details/{identifier} ({len(targets)} files, {total_bytes / 1024 / 1024:.1f} MiB)')
+        for p in targets:
+            rel = p.relative_to(out_dir).as_posix()
+            print(f'  {rel} ({p.stat().st_size} bytes)')
+        return
+
+    access = os.environ.get('IA_ACCESS')
+    secret = os.environ.get('IA_SECRET')
+    if not access or not secret:
+        raise SystemExit('IA_ACCESS and IA_SECRET environment variables are required for upload-ia')
+
+    session = get_session()
+    for i, p in enumerate(targets):
+        rel = p.relative_to(out_dir).as_posix()
+        size = p.stat().st_size
+        headers = {
+            'authorization': f'LOW {access}:{secret}',
+            'x-archive-queue-derive': '0',
+            'Content-Length': str(size),
+        }
+        if i == 0:
+            headers['x-archive-auto-make-bucket'] = '1'
+            headers['x-archive-size-hint'] = str(total_bytes)
+            for k, v in meta.items():
+                for j, val in enumerate(v if isinstance(v, list) else [v]):
+                    headers[f'x-archive-meta{j:02d}-{k}'] = 'uri(' + urllib.parse.quote(str(val)) + ')'
+        url = f'https://s3.us.archive.org/{urllib.parse.quote(identifier)}/{urllib.parse.quote(rel, safe="/")}'
+
+        for attempt in range(1, 11):
+            try:
+                with open(p, 'rb') as fh:
+                    r = session.put(url, data=fh, headers=headers, timeout=600)
+                if r.status_code in (200, 201):
+                    break
+                if r.status_code == 503 and attempt < 10:
+                    wait = 60 * attempt
+                    print(f'  IA 503 Slow Down for {rel}, retry {attempt} in {wait}s', flush=True)
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError(f'IA PUT failed for {rel}: HTTP {r.status_code} {r.text[:200]}')
+            except requests.RequestException as e:
+                if attempt == 10:
+                    raise
+                wait = 30 * attempt
+                print(f'  IA network error for {rel} ({e}), retry {attempt} in {wait}s', flush=True)
+                time.sleep(wait)
+        print(f'[{i + 1}/{len(targets)}] uploaded {rel} ({size} bytes)', flush=True)
+
+    print(f'IA UPLOAD COMPLETE: https://archive.org/details/{identifier}', flush=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description='Phase 0 KOCW discovery and ISO 28500 WARC 1.1 metadata crawler.')
     sub = p.add_subparsers(dest='command', required=True)
@@ -937,6 +1050,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument('--out', type=Path, default=DEFAULT_OUT, help='Output directory (default: phase0)')
     p_sum.add_argument('--probe', type=int, default=100, help='Number of random lectures to size-probe (0 to skip)')
 
+    p_ia = sub.add_parser('upload-ia', help='Upload Phase 0 WARCs, metadata, manifest, and timestamp to archive.org.')
+    p_ia.add_argument('--out', type=Path, default=DEFAULT_OUT, help='Phase 0 directory (default: phase0)')
+    p_ia.add_argument('--identifier', default=DEFAULT_IA_IDENTIFIER,
+                      help=f'Internet Archive item identifier (default: {DEFAULT_IA_IDENTIFIER})')
+    p_ia.add_argument('--dry-run', action='store_true', help='List files and target item without uploading')
+
     return p
 
 
@@ -952,6 +1071,8 @@ def main():
         cmd_crawl(args.out, workers=args.workers)
     elif args.command == 'summarize':
         cmd_summarize(args.out, probe_n=max(0, args.probe))
+    elif args.command == 'upload-ia':
+        cmd_upload_ia(args.out, identifier=args.identifier, dry_run=args.dry_run)
 
 
 if __name__ == '__main__':
