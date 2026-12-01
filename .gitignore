@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# Secrets and auth tokens
+client_secret*.json
+token.json
+.env
+*ia_env*
+
+# Runtime state, logs, caches, and archival outputs
+progress.json
+progress_*.json
+*.log
+*.out
+kocw_cache/
+phase0/
+bags/
+lectures/
+smoke_test/
+
+# Downloaded media, WARCs, manifests, and timestamp artifacts
+*.warc
+*.warc.gz
+*.mp4
+*.pdf
+*.vtt
+*.srt
+*.smi
+*.zip
+*.part
+*.tsq
+*.tsr
+*.ots
+
+# Local catalog exports
+kocw_catalog.csv
+kocw_candidates.json
+kocw_ranked.json
+kocw_selected.json

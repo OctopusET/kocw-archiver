@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kocw-archiver"
+version = "0.1.0"
+description = "WARC 1.1 and RFC 8493 BagIt archival toolkit for Korea Open CourseWare (KOCW)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "requests",
+    "google-api-python-client",
+    "google-auth-oauthlib",
+]
+
+[project.scripts]
+kocw-phase0 = "kocw_phase0:main"
+kocw-bagit = "kocw_bagit:main"
+kocw-scan = "kocw_scan:main"
+kocw-archive = "kocw_archive:main"
+kocw-upload = "upload:main"
+
+[tool.setuptools]
+py-modules = [
+    "kocw_phase0",
+    "kocw_bagit",
+    "kocw_scan",
+    "kocw_archive",
+    "upload",
+]
