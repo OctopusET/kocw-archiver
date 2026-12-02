@@ -10,6 +10,7 @@ import argparse
 import datetime
 import gzip
 import hashlib
+import html
 import io
 import json
 import os
@@ -576,6 +577,18 @@ def download_file(session: requests.Session, url: str, dest: Path, part: Path,
     raise last_err
 
 
+HTML_ENTITY_RE = re.compile(r'&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);')
+URL_PREFIX_RE = re.compile(r'^(?:https?://|/)', re.I)
+
+
+def normalize_asset_url(raw_url: str) -> str:
+    """Decode semicolon-terminated HTML entities and resolve absolute or root-relative URLs."""
+    cleaned = HTML_ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), (raw_url or '').strip())
+    if not cleaned or not URL_PREFIX_RE.match(cleaned):
+        return ''
+    return urllib.parse.urljoin('https://www.kocw.net', cleaned)
+
+
 def plan_course_assets(course: dict, only: set) -> dict:
     """Extract deduplicated KOCW-hosted asset download targets for one course."""
     plan = {'docs': [], 'captions': [], 'thumbs': [], 'videos': []}
@@ -583,15 +596,14 @@ def plan_course_assets(course: dict, only: set) -> dict:
     if 'docs' in only:
         seen = set()
         for idx, d in enumerate(course.get('docs') or [], 1):
-            raw_url = (d.get('url') or '').strip()
-            if not raw_url:
+            url = normalize_asset_url(d.get('url'))
+            if not url:
                 continue
             hosted = d.get('kocw_hosted')
             if hosted is None:
-                hosted = is_kocw_host(raw_url)
+                hosted = is_kocw_host(url)
             if not hosted:
                 continue
-            url = urllib.parse.urljoin('https://www.kocw.net', raw_url)
             if url in seen:
                 continue
             seen.add(url)
@@ -605,23 +617,18 @@ def plan_course_assets(course: dict, only: set) -> dict:
             if lec.get('captionUrl'):
                 raw_caps.append(lec['captionUrl'])
         for idx, raw_url in enumerate(raw_caps, 1):
-            raw_url = (raw_url or '').strip()
-            if not raw_url:
-                continue
-            url = urllib.parse.urljoin('https://www.kocw.net', raw_url)
-            if not is_kocw_host(url) or url in seen:
+            url = normalize_asset_url(raw_url)
+            if not url or not is_kocw_host(url) or url in seen:
                 continue
             seen.add(url)
             fname = f'{len(plan["captions"]) + 1:03d}-{safe_url_filename(url, f"caption_{idx:03d}.vtt")}'
             plan['captions'].append({'url': url, 'rel': f'data/captions/{fname}'})
 
     if 'thumbs' in only:
-        raw_thumb = (course.get('thumbnail') or '').strip()
-        if raw_thumb and 'vod.png' not in raw_thumb:
-            url = urllib.parse.urljoin('https://www.kocw.net', raw_thumb)
-            if is_kocw_host(url):
-                fname = safe_url_filename(url, 'thumbnail.jpg')
-                plan['thumbs'].append({'url': url, 'rel': f'data/thumbnail/{fname}'})
+        url = normalize_asset_url(course.get('thumbnail'))
+        if url and 'vod.png' not in url and is_kocw_host(url):
+            fname = safe_url_filename(url, 'thumbnail.jpg')
+            plan['thumbs'].append({'url': url, 'rel': f'data/thumbnail/{fname}'})
 
     if 'videos' in only:
         for idx, lec in enumerate(course.get('lectures') or [], 1):

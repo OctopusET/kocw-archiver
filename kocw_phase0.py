@@ -300,6 +300,14 @@ def is_kocw_host(url: str) -> bool:
     return bool(KOCW_HOST_RE.search(host))
 
 
+HTML_ENTITY_RE = re.compile(r'&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);')
+
+
+def unescape_url(raw: str) -> str:
+    """Decode semicolon-terminated HTML entities in a URL without altering bare query params."""
+    return HTML_ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), (raw or '').strip())
+
+
 def parse_kem_view(kem_id: int, page: str) -> dict:
     cid_m = re.search(r'cview\.do\?cid=([0-9a-fA-F]+)', page)
     title_m = re.search(r'og:title"\s+content="([^"]*)"', page)
@@ -327,7 +335,7 @@ def parse_kem_view(kem_id: int, page: str) -> dict:
     captions = set()
     for m in fplay_re.finditer(page):
         loc, _, lid, _, ltitle, num, cap = m.groups()
-        cap = (cap or '').strip()
+        cap = unescape_url((cap or '').replace("\\'", "'"))
         if cap:
             captions.add(urllib.parse.urljoin('https://www.kocw.net', cap))
         lectures.setdefault(int(num), {
@@ -344,7 +352,7 @@ def parse_kem_view(kem_id: int, page: str) -> dict:
     )
     for m in fvew_re.finditer(page):
         url, _, lid, dtype, _ = m.groups()
-        url = url.strip()
+        url = unescape_url(url.replace("\\'", "'"))
         if not url:
             continue
         docs.setdefault(url, {
@@ -356,8 +364,8 @@ def parse_kem_view(kem_id: int, page: str) -> dict:
         })
 
     # Capture extra document URLs referenced in downDocFile() zip.file(...)
-    for m in re.finditer(r"urlToPromise\(\s*'([^']+)'\s*\)", page):
-        url = m.group(1).strip()
+    for m in re.finditer(r"urlToPromise\(\s*'((?:[^'\\]|\\.)+)'\s*\)", page):
+        url = unescape_url(m.group(1).replace("\\'", "'"))
         if url and url not in docs:
             docs[url] = {
                 'url': url,
@@ -369,7 +377,7 @@ def parse_kem_view(kem_id: int, page: str) -> dict:
 
     # Capture subtitle URLs anywhere in the page
     for m in re.finditer(r"(?:https?://[^\s'\"<>]+|/home/caption/[^\s'\"<>]+)\.(?:vtt|srt|smi)", page, re.I):
-        captions.add(urllib.parse.urljoin('https://www.kocw.net', m.group(0)))
+        captions.add(urllib.parse.urljoin('https://www.kocw.net', unescape_url(m.group(0))))
 
     lic = license_of(page)
     desc_m = re.search(r'평점 \S+ \(\d+\) (.*)', block)
@@ -385,7 +393,7 @@ def parse_kem_view(kem_id: int, page: str) -> dict:
         'rating': field('평점'),
         'license': lic,
         'license_type': classify_license(lic),
-        'thumbnail': urllib.parse.urljoin('https://www.kocw.net', thumb_m.group(1)) if thumb_m else '',
+        'thumbnail': urllib.parse.urljoin('https://www.kocw.net', unescape_url(thumb_m.group(1))) if thumb_m else '',
         'description': desc_m.group(1)[:600] if desc_m else '',
         'lectures': [lectures[k] for k in sorted(lectures)],
         'docs': list(docs.values()),
