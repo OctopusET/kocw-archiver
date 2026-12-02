@@ -25,7 +25,8 @@ import urllib.parse
 import uuid
 import zlib
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from decimal import Decimal
 from pathlib import Path
 
 import requests
@@ -139,7 +140,7 @@ def sanitize_tag_value(val: str) -> str:
 
 
 def format_size(nbytes: int) -> str:
-    units = ('B', 'KB', 'MB', 'GB', 'TB')
+    units = ('B', 'KiB', 'MiB', 'GiB', 'TiB')
     val = float(nbytes)
     for u in units:
         if val < 1024.0 or u == units[-1]:
@@ -896,7 +897,94 @@ def parse_only(spec: str) -> set[str]:
     return parts
 
 
-def load_courses(courses_path: Path, license_mode: str, shard, kem_range, limit: int | None) -> list[dict]:
+BYTE_UNITS = {
+    '': 1,
+    'b': 1,
+    'k': 1024,
+    'kib': 1024,
+    'm': 1024 ** 2,
+    'mib': 1024 ** 2,
+    'g': 1024 ** 3,
+    'gib': 1024 ** 3,
+    't': 1024 ** 4,
+    'tib': 1024 ** 4,
+    'p': 1024 ** 5,
+    'pib': 1024 ** 5,
+    'kb': 1000,
+    'mb': 1000 ** 2,
+    'gb': 1000 ** 3,
+    'tb': 1000 ** 4,
+    'pb': 1000 ** 5,
+}
+
+
+def parse_byte_size(spec: str) -> int:
+    """Parse human-readable byte size: K/KiB..P/PiB (1024^n), KB..PB (1000^n), or raw bytes."""
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([a-zA-Z]*)', (spec or '').strip())
+    if not m:
+        raise SystemExit(f'Invalid --max-bytes {spec!r}: expected size like 5.5T, 500G, 100MB, or 1024')
+    num_s, unit_s = m.group(1), m.group(2).lower()
+    mult = BYTE_UNITS.get(unit_s)
+    if mult is None:
+        raise SystemExit(
+            f'Invalid --max-bytes unit {m.group(2)!r}: use B, K/KiB..P/PiB (1024^n), or KB..PB (1000^n)'
+        )
+    total = int(Decimal(num_s) * mult)
+    if total <= 0:
+        raise SystemExit(f'Invalid --max-bytes {spec!r}: must be > 0')
+    return total
+
+
+def course_views(course: dict) -> int:
+    raw = (course.get('listing') or {}).get('viewCount')
+    if raw is None or raw == '':
+        raw = course.get('views')
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    cleaned = re.sub(r'[,\s]+', '', str(raw))
+    return int(cleaned) if cleaned.isdigit() else 0
+
+
+def existing_payload_bytes(out_dir: Path) -> int:
+    """Sum existing BagIt payload bytes under out_dir/kocw-*/data."""
+    if not out_dir.is_dir():
+        return 0
+    total = 0
+    for bag in out_dir.iterdir():
+        data_dir = bag / 'data'
+        if bag.is_dir() and bag.name.startswith('kocw-') and data_dir.is_dir():
+            for p in data_dir.rglob('*'):
+                if p.is_file():
+                    total += p.stat().st_size
+    return total
+
+
+class ByteBudget:
+    """Thread-safe cumulative payload byte budget tracker."""
+
+    def __init__(self, limit_bytes: int, initial_bytes: int = 0):
+        self.limit = limit_bytes
+        self.used = initial_bytes
+        self.lock = threading.Lock()
+
+    def add(self, nbytes: int) -> int:
+        with self.lock:
+            self.used += nbytes
+            return self.used
+
+    def exceeded(self) -> bool:
+        with self.lock:
+            return self.used >= self.limit
+
+    def snapshot(self) -> tuple[int, int]:
+        with self.lock:
+            return self.used, self.limit
+
+
+def load_courses(courses_path: Path, license_mode: str, shard, kem_range, limit: int | None,
+                 order: str = 'kemid') -> list[dict]:
     if not courses_path.is_file():
         raise SystemExit(f'Courses file not found: {courses_path}')
     by_id = {}
@@ -927,18 +1015,28 @@ def load_courses(courses_path: Path, license_mode: str, shard, kem_range, limit:
                 continue
         selected.append(c)
 
+    if order == 'views':
+        selected.sort(key=lambda c: (-course_views(c), int(c['kemId'])))
+    else:
+        selected.sort(key=lambda c: int(c['kemId']))
+
     if limit is not None:
         selected = selected[:limit]
     return selected
 
 
 def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, stamp_each_bag: bool,
-                  err_lock: threading.Lock) -> dict:
+                  err_lock: threading.Lock, budget: ByteBudget | None = None) -> dict:
     kem_id = int(course['kemId'])
+    if budget is not None and budget.exceeded():
+        return {'kemId': kem_id, 'skipped_empty': True, 'budget_stopped': True,
+                'downloaded': 0, 'skipped': 0, 'errors': 0}
+
     plan = plan_course_assets(course, only)
     total_assets = sum(len(v) for v in plan.values())
     if only != {'docs', 'captions', 'thumbs', 'videos'} and total_assets == 0:
-        return {'kemId': kem_id, 'skipped_empty': True, 'downloaded': 0, 'skipped': 0, 'errors': 0}
+        return {'kemId': kem_id, 'skipped_empty': True, 'budget_stopped': False,
+                'downloaded': 0, 'skipped': 0, 'errors': 0}
 
     bag_dir = out_dir / f'kocw-{kem_id}'
     data_dir = bag_dir / 'data'
@@ -953,6 +1051,7 @@ def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, s
     downloaded = 0
     skipped = 0
     errors = 0
+    budget_stopped = False
 
     def log_err(kind: str, ref: str, exc: Exception):
         nonlocal errors
@@ -969,8 +1068,16 @@ def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, s
 
     try:
         for kind in ('docs', 'captions', 'thumbs'):
+            if budget_stopped:
+                break
             for item in plan[kind]:
                 dest = bag_dir / item['rel']
+                if dest.exists() and dest.stat().st_size > 0:
+                    skipped += 1
+                    continue
+                if budget is not None and budget.exceeded():
+                    budget_stopped = True
+                    break
                 part = tmp_dir / (Path(item['rel']).name + '.part')
                 try:
                     res = download_file(session, item['url'], dest, part, is_video=False)
@@ -978,6 +1085,8 @@ def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, s
                         skipped += 1
                     else:
                         downloaded += 1
+                        if budget is not None:
+                            budget.add(res['bytes'])
                         warc.write_header_exchange(
                             'GET', res['url'], res['req_headers'],
                             res['status'], res['reason'], res['resp_headers'],
@@ -986,27 +1095,33 @@ def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, s
                 except Exception as e:
                     log_err(kind, item['url'], e)
 
-        for item in plan['videos']:
-            dest = bag_dir / item['rel']
-            part = tmp_dir / (Path(item['rel']).name + '.part')
-            if dest.exists() and dest.stat().st_size > 0 and ffprobe_duration(dest) is not None:
-                skipped += 1
-                continue
-            try:
-                vurl = resolve_vod_url(session, warc, item['loc'])
-                res = download_file(session, vurl, dest, part, is_video=True, timeout=120)
-                if res['skipped']:
+        if not budget_stopped:
+            for item in plan['videos']:
+                dest = bag_dir / item['rel']
+                part = tmp_dir / (Path(item['rel']).name + '.part')
+                if dest.exists() and dest.stat().st_size > 0 and ffprobe_duration(dest) is not None:
                     skipped += 1
-                else:
-                    downloaded += 1
-                    warc.write_header_exchange(
-                        'GET', res['url'], res['req_headers'],
-                        res['status'], res['reason'], res['resp_headers'],
-                        res['remote_ip'], res['sha256'], res['bytes'], item['rel'],
-                        duration_sec=res['duration_sec'],
-                    )
-            except Exception as e:
-                log_err('videos', item['rel'], e)
+                    continue
+                if budget is not None and budget.exceeded():
+                    budget_stopped = True
+                    break
+                try:
+                    vurl = resolve_vod_url(session, warc, item['loc'])
+                    res = download_file(session, vurl, dest, part, is_video=True, timeout=120)
+                    if res['skipped']:
+                        skipped += 1
+                    else:
+                        downloaded += 1
+                        if budget is not None:
+                            budget.add(res['bytes'])
+                        warc.write_header_exchange(
+                            'GET', res['url'], res['req_headers'],
+                            res['status'], res['reason'], res['resp_headers'],
+                            res['remote_ip'], res['sha256'], res['bytes'], item['rel'],
+                            duration_sec=res['duration_sec'],
+                        )
+                except Exception as e:
+                    log_err('videos', item['rel'], e)
     finally:
         warc.close()
         if tmp_dir.is_dir():
@@ -1023,6 +1138,7 @@ def mirror_course(course: dict, out_dir: Path, only: set[str], timestamp: str, s
     return {
         'kemId': kem_id,
         'skipped_empty': False,
+        'budget_stopped': budget_stopped,
         'downloaded': downloaded,
         'skipped': skipped,
         'errors': errors,
@@ -1174,6 +1290,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Asset types to mirror: all, docs, captions, thumbs, videos, or comma-separated (default: all)')
     p.add_argument('--license', choices=('all', 'open'), default='all',
                    help='License filter: all or open (CC/KOGL only; default: all)')
+    p.add_argument('--order', choices=('kemid', 'views'), default='kemid',
+                   help='Course order: kemid ascending (default) or views descending')
+    p.add_argument('--max-bytes',
+                   help='Stop queuing new downloads once payload in --out reaches SIZE '
+                        '(B; K/KiB..P/PiB = 1024^n; KB..PB = 1000^n; e.g. 5.5T, 500G, 100MB)')
     p.add_argument('--workers', type=int, default=2, help='Concurrent course workers (default: 2)')
     p.add_argument('--limit', type=int, help='Maximum number of matched courses to process')
     p.add_argument('--dry-run', action='store_true', help='Print matched courses and planned downloads without fetching')
@@ -1204,8 +1325,9 @@ def main():
     shard = parse_shard(args.shard) if args.shard else None
     kem_range = parse_kem_range(args.kem_range) if args.kem_range else None
     only = parse_only(args.only)
+    max_bytes = parse_byte_size(args.max_bytes) if args.max_bytes else None
 
-    courses = load_courses(args.courses, args.license, shard, kem_range, args.limit)
+    courses = load_courses(args.courses, args.license, shard, kem_range, args.limit, order=args.order)
     totals = Counter()
     active_courses = 0
     for c in courses:
@@ -1215,8 +1337,14 @@ def main():
         for k, v in plan.items():
             totals[k] += len(v)
 
+    existing_bytes = existing_payload_bytes(args.out) if max_bytes is not None else 0
+    budget_note = ''
+    if max_bytes is not None:
+        budget_note = f', max_bytes={format_size(max_bytes)} ({max_bytes} B, existing={format_size(existing_bytes)})'
+
     print(
-        f'Matched {len(courses)} courses ({active_courses} active for --only {args.only}): '
+        f'Matched {len(courses)} courses ({active_courses} active for --only {args.only}, '
+        f'order={args.order}{budget_note}): '
         f'docs={totals["docs"]}, captions={totals["captions"]}, '
         f'thumbs={totals["thumbs"]}, videos={totals["videos"]}',
         flush=True,
@@ -1226,7 +1354,7 @@ def main():
         for c in courses[:10]:
             plan = plan_course_assets(c, only)
             print(
-                f'  kemId={c["kemId"]} lic={c.get("license_type", "NONE")} '
+                f'  kemId={c["kemId"]} views={course_views(c)} lic={c.get("license_type", "NONE")} '
                 f'docs={len(plan["docs"])} caps={len(plan["captions"])} '
                 f'vids={len(plan["videos"])} title={c.get("title", "")!r}'
             )
@@ -1235,32 +1363,60 @@ def main():
         return
 
     args.out.mkdir(parents=True, exist_ok=True)
+    budget = ByteBudget(max_bytes, initial_bytes=existing_bytes) if max_bytes is not None else None
     err_lock = threading.Lock()
     done_courses = 0
     dl_files = 0
     skip_files = 0
     err_files = 0
+    processed = 0
+    budget_stopped = False
     t0 = time.time()
 
+    course_iter = iter(courses)
+    in_flight = set()
+
+    def submit_next(pool):
+        nonlocal budget_stopped
+        while len(in_flight) < args.workers:
+            if budget is not None and budget.exceeded():
+                budget_stopped = True
+                break
+            try:
+                c = next(course_iter)
+            except StopIteration:
+                break
+            in_flight.add(
+                pool.submit(mirror_course, c, args.out, only, args.timestamp, args.stamp_each_bag, err_lock, budget)
+            )
+
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = [
-            pool.submit(mirror_course, c, args.out, only, args.timestamp, args.stamp_each_bag, err_lock)
-            for c in courses
-        ]
-        for idx, fut in enumerate(as_completed(futs), 1):
-            res = fut.result()
-            if not res['skipped_empty']:
-                done_courses += 1
-            dl_files += res['downloaded']
-            skip_files += res['skipped']
-            err_files += res['errors']
-            if idx % 25 == 0 or idx == len(futs):
-                elapsed = time.time() - t0
-                print(
-                    f'[{utc_now()}] {idx}/{len(futs)} courses '
-                    f'(bags={done_courses}, +{dl_files} files, {skip_files} skipped, {err_files} err, {elapsed:.0f}s)',
-                    flush=True,
-                )
+        submit_next(pool)
+        while in_flight:
+            done_futs, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done_futs:
+                res = fut.result()
+                processed += 1
+                if not res['skipped_empty']:
+                    done_courses += 1
+                if res.get('budget_stopped'):
+                    budget_stopped = True
+                dl_files += res['downloaded']
+                skip_files += res['skipped']
+                err_files += res['errors']
+                if processed % 25 == 0 or (not in_flight and budget_stopped):
+                    elapsed = time.time() - t0
+                    b_note = ''
+                    if budget is not None:
+                        used, lim = budget.snapshot()
+                        b_note = f', budget={format_size(used)}/{format_size(lim)}'
+                    print(
+                        f'[{utc_now()}] {processed}/{len(courses)} courses '
+                        f'(bags={done_courses}, +{dl_files} files, {skip_files} skipped, '
+                        f'{err_files} err{b_note}, {elapsed:.0f}s)',
+                        flush=True,
+                    )
+            submit_next(pool)
 
     tmp_root = args.out / '.tmp'
     if tmp_root.is_dir():
@@ -1269,12 +1425,20 @@ def main():
         except OSError:
             pass
 
-    if args.timestamp != 'none' and not args.stamp_each_bag and done_courses > 0:
+    if done_courses > 0:
         cm = write_collection_manifest(args.out)
-        stamp_file(cm, args.timestamp)
+        if args.timestamp != 'none' and not args.stamp_each_bag:
+            stamp_file(cm, args.timestamp)
+
+    b_final = ''
+    if budget is not None:
+        used, lim = budget.snapshot()
+        state = 'budget reached' if budget.exceeded() else 'within budget'
+        b_final = f', payload={format_size(used)}/{format_size(lim)} ({state})'
 
     print(
-        f'MIRROR COMPLETE: {done_courses} bags, {dl_files} downloaded, {skip_files} skipped, {err_files} errors',
+        f'MIRROR COMPLETE: {done_courses} bags, {dl_files} downloaded, {skip_files} skipped, '
+        f'{err_files} errors{b_final}',
         flush=True,
     )
 

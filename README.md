@@ -72,6 +72,9 @@ Pass `--out DIR` to any subcommand to change the output directory (default: `pha
 
 # Phase 2: mirror MP4 videos for open-licensed courses in a kemId range
 .venv/bin/python kocw_bagit.py --courses phase0/courses.jsonl --shard 1/8 --kem-range 1000000:1500000 --only videos --license open --out bags --workers 2
+
+# Priority + storage-budget mode (top-viewed courses up to 5.5 TiB)
+.venv/bin/python kocw_bagit.py --courses phase0/courses.jsonl --only videos --order views --max-bytes 5.5T --out bags --workers 2
 ```
 
 Flags:
@@ -81,9 +84,11 @@ Flags:
 - `--kem-range MIN:MAX`: Inclusive `kemId` filter (open-ended `MIN:` or `:MAX` supported).
 - `--only LIST`: Subset of `all`, `docs`, `captions`, `thumbs`, `videos` (comma-separated).
 - `--license all|open`: Mirror all courses or only CC/KOGL-licensed courses.
+- `--order kemid|views`: Process courses by `kemId` ascending (default) or view count descending.
+- `--max-bytes SIZE`: Stop queuing new downloads once existing + newly downloaded payload in `--out` reaches `SIZE`; in-flight downloads finish and finalize valid BagIt manifests. Units: `B` (bytes), `K`/`KiB`..`P`/`PiB` (binary `1024^n`), `KB`..`PB` (decimal `1000^n`).
 - `--workers W`: Concurrent course workers (default: `2`).
 - `--limit N`: Cap matched courses processed.
-- `--dry-run`: Print matched counts and sample courses without downloading.
+- `--dry-run`: Print matched counts, order, budget, and sample courses without downloading.
 
 ### BagIt Layout and Provenance
 
